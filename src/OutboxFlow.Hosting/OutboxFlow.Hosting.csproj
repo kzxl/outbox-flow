@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net9.0</TargetFrameworks>
+    <PackageId>OutboxFlow.Hosting</PackageId>
+    <Description>ASP.NET Core / Generic Host DI extensions, BackgroundService relay host, and HealthCheck integration for OutboxFlow.</Description>
+    <PackageTags>outbox;hosting;background-service;health-checks;dotnet</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OutboxFlow.Abstractions\OutboxFlow.Abstractions.csproj" />
+    <ProjectReference Include="..\OutboxFlow.Core\OutboxFlow.Core.csproj" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+  </ItemGroup>
+</Project>

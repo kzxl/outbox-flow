@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <PackageId>OutboxFlow.Abstractions</PackageId>
+    <Description>Zero-dependency contracts for transactional outbox and inbox deduplication in .NET.</Description>
+    <PackageTags>outbox;inbox;transactional-outbox;messaging;reliability;dotnet</PackageTags>
+  </PropertyGroup>
+</Project>

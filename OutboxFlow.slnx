@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/OutboxFlow.Abstractions/OutboxFlow.Abstractions.csproj" />
+    <Project Path="src/OutboxFlow.Core/OutboxFlow.Core.csproj" />
+    <Project Path="src/OutboxFlow.SqlServer/OutboxFlow.SqlServer.csproj" />
+    <Project Path="src/OutboxFlow.Hosting/OutboxFlow.Hosting.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/OutboxFlow.UnitTests/OutboxFlow.UnitTests.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/OutboxFlow.Sample/OutboxFlow.Sample.csproj" />
+  </Folder>
+</Solution>

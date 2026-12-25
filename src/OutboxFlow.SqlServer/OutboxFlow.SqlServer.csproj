@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;net8.0;net9.0</TargetFrameworks>
+    <PackageId>OutboxFlow.SqlServer</PackageId>
+    <Description>SQL Server 2012+ transactional outbox and inbox store using Dapper and UPDLOCK/READPAST batch claiming.</Description>
+    <PackageTags>outbox;sqlserver;dapper;transactional-outbox;dotnet</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OutboxFlow.Abstractions\OutboxFlow.Abstractions.csproj" />
+    <PackageReference Include="Dapper" />
+    <PackageReference Include="Microsoft.Data.SqlClient" />
+  </ItemGroup>
+</Project>

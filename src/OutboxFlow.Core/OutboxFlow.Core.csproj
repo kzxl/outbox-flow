@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;net8.0;net9.0</TargetFrameworks>
+    <PackageId>OutboxFlow.Core</PackageId>
+    <Description>Core relay engine, bounded channel worker pool, lease renewal, backoff, and in-memory stores for OutboxFlow.</Description>
+    <PackageTags>outbox;relay;channel;backoff;dead-letter;dotnet</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OutboxFlow.Abstractions\OutboxFlow.Abstractions.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <PackageReference Include="System.Threading.Channels" />
+    <PackageReference Include="System.Text.Json" />
+  </ItemGroup>
+</Project>

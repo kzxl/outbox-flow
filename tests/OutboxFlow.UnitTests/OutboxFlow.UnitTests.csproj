@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Supplies the dependency injection container and health check types used by hosting tests (no extra package versions). -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\OutboxFlow.Abstractions\OutboxFlow.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\OutboxFlow.Core\OutboxFlow.Core.csproj" />
+    <ProjectReference Include="..\..\src\OutboxFlow.SqlServer\OutboxFlow.SqlServer.csproj" />
+    <ProjectReference Include="..\..\src\OutboxFlow.Hosting\OutboxFlow.Hosting.csproj" />
+    <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>
