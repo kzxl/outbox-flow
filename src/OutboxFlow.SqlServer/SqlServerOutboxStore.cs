@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,7 +25,8 @@ namespace OutboxFlow.SqlServer
     /// and never commits, rolls back, closes, or disposes it. Otherwise the store opens and disposes its own connection.
     /// </para>
     /// </remarks>
-    public sealed class SqlServerOutboxStore : IOutboxStore, IDeadLetterOperator
+    public sealed class SqlServerOutboxStore
+        : IOutboxStore, IDeadLetterOperator, IOutboxMaintenanceStore, IBatchLeaseStore, IOutboxMetricsStore
     {
         private const int TopicSize = 256;
         private const int WorkerIdSize = 200;
@@ -102,6 +104,19 @@ namespace OutboxFlow.SqlServer
                 return 0;
             }
 
+            // Generated identities are correlated by MessageId, so identifiers must be unique within the batch.
+            HashSet<Guid> explicitIds = new HashSet<Guid>();
+            for (int i = 0; i < messages.Count; i++)
+            {
+                Guid messageId = messages[i].MessageId;
+                if (messageId != Guid.Empty && !explicitIds.Add(messageId))
+                {
+                    throw new ArgumentException(
+                        "Batch contains the MessageId " + messageId + " more than once.",
+                        nameof(messages));
+                }
+            }
+
             DateTime now = _clock();
             PreparedMessage[] prepared = new PreparedMessage[messages.Count];
             for (int i = 0; i < prepared.Length; i++)
@@ -114,9 +129,10 @@ namespace OutboxFlow.SqlServer
                 .OpenAsync(_options, connection, transaction, requireTransaction: true, cancellationToken)
                 .ConfigureAwait(false))
             {
-                for (int i = 0; i < prepared.Length; i++)
+                for (int offset = 0; offset < prepared.Length; offset += SqlServerOutboxStatements.MaxEnqueueBatchRows)
                 {
-                    ids[i] = await InsertAsync(scope, prepared[i], cancellationToken).ConfigureAwait(false);
+                    int count = Math.Min(SqlServerOutboxStatements.MaxEnqueueBatchRows, prepared.Length - offset);
+                    await InsertChunkAsync(scope, prepared, offset, count, now, ids, cancellationToken).ConfigureAwait(false);
                 }
 
                 scope.Complete();
@@ -337,6 +353,126 @@ namespace OutboxFlow.SqlServer
             return ExecuteScalarInTransactionAsync(Statements.PurgeDeadLetters, parameters, cancellationToken);
         }
 
+        /// <inheritdoc />
+        /// <remarks>
+        /// Each chunk is a separate <c>DELETE TOP (@BatchSize)</c> statement on a store-owned connection without an enclosing
+        /// transaction, so locks are released after every chunk. The filtered index
+        /// <c>IX_{table}_Succeeded_ProcessedUtc</c> keeps each chunk a range seek.
+        /// </remarks>
+        public async Task<int> PruneSucceededAsync(DateTime olderThanUtc, int batchSize, CancellationToken cancellationToken = default)
+        {
+            if (batchSize <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(batchSize), batchSize, "Batch size must be greater than zero.");
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            DynamicParameters parameters = new DynamicParameters();
+            parameters.Add("BatchSize", batchSize, DbType.Int32);
+            SqlStoreSupport.AddUtc(parameters, "OlderThanUtc", olderThanUtc);
+
+            int total = 0;
+            using (SqlConnectionScope scope = await OpenAsync(false, cancellationToken).ConfigureAwait(false))
+            {
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int deleted = await scope.Connection
+                        .ExecuteAsync(SqlStoreSupport.Command(Statements.PruneSucceeded, parameters, scope, _options, cancellationToken))
+                        .ConfigureAwait(false);
+                    total += Math.Max(0, deleted);
+                    if (deleted < batchSize)
+                    {
+                        return total;
+                    }
+                }
+            }
+        }
+
+        /// <inheritdoc />
+        public async Task<IReadOnlyDictionary<long, bool>> ExtendLeaseBatchAsync(
+            IReadOnlyList<long> ids,
+            string workerId,
+            TimeSpan leaseDuration,
+            CancellationToken cancellationToken = default)
+        {
+            if (ids is null)
+            {
+                throw new ArgumentNullException(nameof(ids));
+            }
+
+            ValidateWorkerId(workerId);
+            if (leaseDuration <= TimeSpan.Zero)
+            {
+                throw new ArgumentOutOfRangeException(nameof(leaseDuration), leaseDuration, "Lease duration must be greater than zero.");
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            Dictionary<long, bool> result = new Dictionary<long, bool>(ids.Count);
+            List<long> distinct = new List<long>(ids.Count);
+            foreach (long id in ids)
+            {
+                if (!result.ContainsKey(id))
+                {
+                    result.Add(id, false);
+                    distinct.Add(id);
+                }
+            }
+
+            if (distinct.Count == 0)
+            {
+                return result;
+            }
+
+            using (SqlConnectionScope scope = await OpenAsync(false, cancellationToken).ConfigureAwait(false))
+            {
+                for (int offset = 0; offset < distinct.Count; offset += SqlServerOutboxStatements.MaxExtendLeaseBatchIds)
+                {
+                    int count = Math.Min(SqlServerOutboxStatements.MaxExtendLeaseBatchIds, distinct.Count - offset);
+                    DateTime now = _clock();
+                    DynamicParameters parameters = new DynamicParameters();
+                    SqlStoreSupport.AddString(parameters, "WorkerId", workerId, WorkerIdSize);
+                    SqlStoreSupport.AddUtc(parameters, "UtcNow", now);
+                    SqlStoreSupport.AddUtc(parameters, "LockedUntilUtc", now + leaseDuration);
+                    for (int i = 0; i < count; i++)
+                    {
+                        parameters.Add("Id" + i.ToString(CultureInfo.InvariantCulture), distinct[offset + i], DbType.Int64);
+                    }
+
+                    CommandDefinition command = SqlStoreSupport.Command(Statements.GetExtendLeaseBatch(count), parameters, scope, _options, cancellationToken);
+                    using (IDataReader reader = await scope.Connection.ExecuteReaderAsync(command).ConfigureAwait(false))
+                    {
+                        while (reader.Read())
+                        {
+                            long extended = reader.GetInt64(0);
+                            if (result.ContainsKey(extended))
+                            {
+                                result[extended] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        /// <inheritdoc />
+        public async Task<OutboxQueueMetrics> GetQueueMetricsAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using (SqlConnectionScope scope = await OpenAsync(false, cancellationToken).ConfigureAwait(false))
+            {
+                OutboxQueueMetrics? metrics = await scope.Connection
+                    .QueryFirstOrDefaultAsync<OutboxQueueMetrics>(
+                        SqlStoreSupport.Command(Statements.QueueMetrics, new DynamicParameters(), scope, _options, cancellationToken))
+                    .ConfigureAwait(false);
+                metrics ??= new OutboxQueueMetrics();
+                metrics.OldestPendingUtc = SqlStoreSupport.ToUtc(metrics.OldestPendingUtc);
+                return metrics;
+            }
+        }
+
         private static void ValidateMessage(OutboxMessage message, string parameterName)
         {
             if (string.IsNullOrWhiteSpace(message.Topic))
@@ -447,6 +583,66 @@ namespace OutboxFlow.SqlServer
             return await scope.Connection
                 .ExecuteScalarAsync<long>(SqlStoreSupport.Command(Statements.Enqueue, parameters, scope, _options, cancellationToken))
                 .ConfigureAwait(false);
+        }
+
+        private async Task InsertChunkAsync(
+            SqlConnectionScope scope,
+            PreparedMessage[] prepared,
+            int offset,
+            int count,
+            DateTime now,
+            long[] ids,
+            CancellationToken cancellationToken)
+        {
+            DynamicParameters parameters = new DynamicParameters();
+            SqlStoreSupport.AddUtc(parameters, "CreatedUtc", now);
+            Dictionary<Guid, int> positions = new Dictionary<Guid, int>(count);
+            for (int row = 0; row < count; row++)
+            {
+                PreparedMessage message = prepared[offset + row];
+                OutboxMessage source = message.Source;
+                string n = row.ToString(CultureInfo.InvariantCulture);
+                parameters.Add("MessageId" + n, message.MessageId, DbType.Guid);
+                SqlStoreSupport.AddString(parameters, "TenantId" + n, source.TenantId, 128);
+                SqlStoreSupport.AddString(parameters, "Topic" + n, source.Topic, TopicSize);
+                SqlStoreSupport.AddString(parameters, "PayloadJson" + n, source.PayloadJson, -1);
+                SqlStoreSupport.AddString(parameters, "HeadersJson" + n, source.HeadersJson, -1);
+                SqlStoreSupport.AddString(parameters, "IdempotencyKey" + n, source.IdempotencyKey, 250);
+                SqlStoreSupport.AddString(parameters, "CorrelationId" + n, source.CorrelationId, 128);
+                parameters.Add("MaxAttempts" + n, message.MaxAttempts, DbType.Int32);
+                SqlStoreSupport.AddUtc(parameters, "ScheduledUtc" + n, message.ScheduledUtc);
+                SqlStoreSupport.AddUtc(parameters, "NextAttemptUtc" + n, message.NextAttemptUtc);
+                positions.Add(message.MessageId, offset + row);
+            }
+
+            int assigned = 0;
+            CommandDefinition command = SqlStoreSupport.Command(Statements.GetEnqueueBatch(count), parameters, scope, _options, cancellationToken);
+            using (IDataReader reader = await scope.Connection.ExecuteReaderAsync(command).ConfigureAwait(false))
+            {
+                // OUTPUT row order is undefined: correlate each generated identity by MessageId.
+                while (reader.Read())
+                {
+                    long id = reader.GetInt64(0);
+                    Guid messageId = reader.GetGuid(1);
+                    if (!positions.TryGetValue(messageId, out int position))
+                    {
+                        throw new InvalidOperationException("The database returned an identity for an unknown MessageId " + messageId + ".");
+                    }
+
+                    if (ids[position] == 0)
+                    {
+                        assigned++;
+                    }
+
+                    ids[position] = id;
+                }
+            }
+
+            if (assigned != count)
+            {
+                throw new InvalidOperationException(
+                    "The database returned " + assigned + " identities for a chunk of " + count + " messages.");
+            }
         }
 
         private Task<SqlConnectionScope> OpenAsync(bool requireTransaction, CancellationToken cancellationToken) =>

@@ -17,7 +17,8 @@ namespace OutboxFlow.Core
     /// Messages are copied on the way in and out, so callers never observe or mutate internal state.
     /// The <see cref="IDbConnection"/> and <see cref="IDbTransaction"/> arguments are ignored.
     /// </remarks>
-    public sealed class InMemoryOutboxStore : IOutboxStore, IDeadLetterOperator
+    public sealed class InMemoryOutboxStore
+        : IOutboxStore, IDeadLetterOperator, IOutboxMaintenanceStore, IBatchLeaseStore, IOutboxMetricsStore
     {
         private readonly object _gate = new object();
         private readonly Dictionary<long, OutboxMessage> _messages = new Dictionary<long, OutboxMessage>();
@@ -429,6 +430,120 @@ namespace OutboxFlow.Core
 
                 return Task.FromResult(purge.Count);
             }
+        }
+
+        /// <inheritdoc />
+        public Task<int> PruneSucceededAsync(DateTime olderThanUtc, int batchSize, CancellationToken cancellationToken = default)
+        {
+            Guard.Positive(batchSize, nameof(batchSize));
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Mirrors the chunked delete of durable stores: each chunk is applied under its own lock acquisition.
+            int total = 0;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int deleted;
+                lock (_gate)
+                {
+                    List<long> chunk = _messages.Values
+                        .Where(m => m.Status == OutboxMessageStatus.Succeeded
+                            && m.ProcessedUtc.HasValue
+                            && m.ProcessedUtc.Value < olderThanUtc)
+                        .OrderBy(m => m.ProcessedUtc)
+                        .ThenBy(m => m.Id)
+                        .Take(batchSize)
+                        .Select(m => m.Id)
+                        .ToList();
+
+                    foreach (long id in chunk)
+                    {
+                        _messages.Remove(id);
+                    }
+
+                    deleted = chunk.Count;
+                }
+
+                total += deleted;
+                if (deleted < batchSize)
+                {
+                    return Task.FromResult(total);
+                }
+            }
+        }
+
+        /// <inheritdoc />
+        public Task<IReadOnlyDictionary<long, bool>> ExtendLeaseBatchAsync(
+            IReadOnlyList<long> ids,
+            string workerId,
+            TimeSpan leaseDuration,
+            CancellationToken cancellationToken = default)
+        {
+            Guard.NotNull(ids, nameof(ids));
+            Guard.NotNull(workerId, nameof(workerId));
+            Guard.Positive(leaseDuration, nameof(leaseDuration));
+            cancellationToken.ThrowIfCancellationRequested();
+
+            Dictionary<long, bool> result = new Dictionary<long, bool>(ids.Count);
+            lock (_gate)
+            {
+                DateTime now = _timeProvider.UtcNow;
+                foreach (long id in ids)
+                {
+                    if (result.ContainsKey(id))
+                    {
+                        continue;
+                    }
+
+                    if (TryGetOwned(id, workerId, now, out OutboxMessage? message))
+                    {
+                        message.LockedUntilUtc = now + leaseDuration;
+                        result[id] = true;
+                    }
+                    else
+                    {
+                        result[id] = false;
+                    }
+                }
+            }
+
+            return Task.FromResult<IReadOnlyDictionary<long, bool>>(result);
+        }
+
+        /// <inheritdoc />
+        public Task<OutboxQueueMetrics> GetQueueMetricsAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            OutboxQueueMetrics metrics = new OutboxQueueMetrics();
+            lock (_gate)
+            {
+                foreach (OutboxMessage message in _messages.Values)
+                {
+                    switch (message.Status)
+                    {
+                        case OutboxMessageStatus.Pending:
+                            metrics.PendingCount++;
+                            break;
+                        case OutboxMessageStatus.RetryScheduled:
+                            metrics.RetryScheduledCount++;
+                            break;
+                        case OutboxMessageStatus.DeadLettered:
+                            metrics.DeadLetterCount++;
+                            break;
+                        default:
+                            continue;
+                    }
+
+                    if (message.Status != OutboxMessageStatus.DeadLettered
+                        && (!metrics.OldestPendingUtc.HasValue || message.NextAttemptUtc < metrics.OldestPendingUtc.Value))
+                    {
+                        metrics.OldestPendingUtc = message.NextAttemptUtc;
+                    }
+                }
+            }
+
+            return Task.FromResult(metrics);
         }
 
         private static void Validate(OutboxMessage message)

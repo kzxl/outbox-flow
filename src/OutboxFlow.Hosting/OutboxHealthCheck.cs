@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using OutboxFlow.Abstractions;
 using OutboxFlow.Core;
 
 namespace OutboxFlow.Hosting
@@ -16,6 +17,9 @@ namespace OutboxFlow.Hosting
     /// <see cref="OutboxHealthCheckOptions.UnhealthyPollFailureThreshold"/>.</description></item>
     /// <item><description>Degraded: consecutive poll failures reached
     /// <see cref="OutboxHealthCheckOptions.DegradedPollFailureThreshold"/>.</description></item>
+    /// <item><description>Degraded: <see cref="OutboxHealthCheckOptions.MaxPendingLag"/> or
+    /// <see cref="OutboxHealthCheckOptions.MaxDeadLetterCount"/> is exceeded (or queue metrics cannot be read), when the
+    /// relay's store implements <see cref="IOutboxMetricsStore"/>.</description></item>
     /// <item><description>Healthy: otherwise.</description></item>
     /// </list>
     /// Register it with <c>services.AddHealthChecks().AddCheck&lt;OutboxHealthCheck&gt;("outbox")</c>.
@@ -35,36 +39,95 @@ namespace OutboxFlow.Hosting
         }
 
         /// <inheritdoc />
-        public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+        public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             OutboxHealthSnapshot snapshot = _engine.GetHealthSnapshot();
-            IReadOnlyDictionary<string, object> data = BuildData(snapshot);
+            Dictionary<string, object> data = BuildData(snapshot);
 
             if (!snapshot.IsRunning)
             {
-                return Task.FromResult(HealthCheckResult.Unhealthy("Outbox relay is not running.", data: data));
+                return HealthCheckResult.Unhealthy("Outbox relay is not running.", data: data);
             }
 
             int failures = snapshot.ConsecutivePollFailures;
             if (failures >= Math.Max(1, _options.UnhealthyPollFailureThreshold))
             {
-                return Task.FromResult(HealthCheckResult.Unhealthy(
+                return HealthCheckResult.Unhealthy(
                     "Outbox relay failed to poll the store " + failures + " consecutive times. Last error: " + snapshot.LastError,
-                    data: data));
+                    data: data);
             }
 
             if (failures >= Math.Max(1, _options.DegradedPollFailureThreshold))
             {
-                return Task.FromResult(HealthCheckResult.Degraded(
+                return HealthCheckResult.Degraded(
                     "Outbox relay failed to poll the store " + failures + " consecutive times. Last error: " + snapshot.LastError,
-                    data: data));
+                    data: data);
             }
 
-            return Task.FromResult(HealthCheckResult.Healthy("Outbox relay is running.", data));
+            string? queueProblem = await CheckQueueAsync(data, cancellationToken).ConfigureAwait(false);
+            if (queueProblem is not null)
+            {
+                return HealthCheckResult.Degraded(queueProblem, data: data);
+            }
+
+            return HealthCheckResult.Healthy("Outbox relay is running.", data);
         }
 
-        private static IReadOnlyDictionary<string, object> BuildData(OutboxHealthSnapshot snapshot)
+        private async Task<string?> CheckQueueAsync(Dictionary<string, object> data, CancellationToken cancellationToken)
+        {
+            if (!_options.MaxPendingLag.HasValue && !_options.MaxDeadLetterCount.HasValue)
+            {
+                return null;
+            }
+
+            if (_engine.Store is not IOutboxMetricsStore metricsStore)
+            {
+                return null;
+            }
+
+            OutboxQueueMetrics metrics;
+            try
+            {
+                metrics = await metricsStore.GetQueueMetricsAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return "Outbox queue metrics are unavailable: " + ex.GetType().FullName + ": " + ex.Message;
+            }
+
+            data["pendingCount"] = metrics.PendingCount;
+            data["retryScheduledCount"] = metrics.RetryScheduledCount;
+            data["deadLetterCount"] = metrics.DeadLetterCount;
+            TimeSpan lag = TimeSpan.Zero;
+            if (metrics.OldestPendingUtc.HasValue)
+            {
+                data["oldestPendingUtc"] = metrics.OldestPendingUtc.Value;
+                TimeSpan waited = _engine.TimeProvider.UtcNow - metrics.OldestPendingUtc.Value;
+                lag = waited > TimeSpan.Zero ? waited : TimeSpan.Zero;
+            }
+
+            data["pendingLagMs"] = lag.TotalMilliseconds;
+
+            if (_options.MaxPendingLag.HasValue && lag > _options.MaxPendingLag.Value)
+            {
+                return "Oldest eligible outbox message has waited " + lag + ", exceeding the limit of " + _options.MaxPendingLag.Value + ".";
+            }
+
+            if (_options.MaxDeadLetterCount.HasValue && metrics.DeadLetterCount > _options.MaxDeadLetterCount.Value)
+            {
+                return "Outbox holds " + metrics.DeadLetterCount + " dead-lettered messages, exceeding the limit of "
+                    + _options.MaxDeadLetterCount.Value + ".";
+            }
+
+            return null;
+        }
+
+        private static Dictionary<string, object> BuildData(OutboxHealthSnapshot snapshot)
         {
             Dictionary<string, object> data = new Dictionary<string, object>(StringComparer.Ordinal)
             {

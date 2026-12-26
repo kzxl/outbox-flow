@@ -7,6 +7,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+### Added
+
+- `IOutboxMaintenanceStore` with chunked `PruneSucceededAsync(DateTime olderThanUtc, int batchSize, CancellationToken)` and SQL Server 2012+ filtered index `IX_*_Succeeded_ProcessedUtc WHERE Status = 3`.
+- Multi-row batched `SqlServerOutboxStore.EnqueueBatchAsync` (chunked <= 100 rows) using `OUTPUT INSERTED.Id, INSERTED.MessageId INTO @ids` with duplicate `MessageId` rejection and safe ID correlation.
+- `IBatchLeaseStore` (`ExtendLeaseBatchAsync` returning `IReadOnlyDictionary<long, bool>`) and worker-level `BatchLeaseCoordinator` cancelling only lost-lease CTS tokens.
+- `IOutboxPublisher` / `OutboxPublisher` (with `JsonTypeInfo<T>` AOT overload on `net8.0+`) injecting W3C `traceparent`/`tracestate` into `HeadersJson`, paired with `OutboxTraceContext` extraction in `OutboxDiagnostics`.
+- `OutboxFlow.EntityFrameworkCore` (`net8.0;net9.0`): `OutboxSaveChangesInterceptor`, `OutboxTransactionInterceptor` (fires `IOutboxSignal.Notify()` post-commit only), and `DbContext` enqueue helpers.
+- `IOutboxMetricsStore` (`GetQueueMetricsAsync`), optional auto-prune sweeper in `OutboxFlowHostingOptions` / `OutboxBackgroundService`, and optional lag/DLQ thresholds in `OutboxHealthCheck`.
+
 ## [0.1.0] - 2026-12-25
 
 Initial public release.

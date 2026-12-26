@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
 
 namespace OutboxFlow.SqlServer
 {
@@ -20,6 +22,21 @@ namespace OutboxFlow.SqlServer
     {
         /// <summary>Maximum stored length of error and dead-letter reason texts.</summary>
         public const int MaxErrorLength = 4000;
+
+        /// <summary>
+        /// Maximum number of rows inserted by one multi-row batch enqueue statement. With ten parameters per row this keeps
+        /// every command far below the SQL Server limit of 2,100 parameters and 1,000 row value expressions.
+        /// </summary>
+        public const int MaxEnqueueBatchRows = 100;
+
+        /// <summary>Maximum number of identifiers renewed by one batch lease extension statement.</summary>
+        public const int MaxExtendLeaseBatchIds = 500;
+
+        /// <summary>Number of parameters bound per row by <see cref="GetEnqueueBatch(int)"/>.</summary>
+        internal const int EnqueueBatchParametersPerRow = 10;
+
+        private readonly string?[] _enqueueBatchCache = new string?[MaxEnqueueBatchRows + 1];
+        private readonly string?[] _extendLeaseBatchCache = new string?[MaxExtendLeaseBatchIds + 1];
 
         private const string OutboxInsertColumns =
             "MessageId, TenantId, Topic, PayloadJson, HeadersJson, IdempotencyKey, CorrelationId, Status, AttemptCount, "
@@ -76,6 +93,53 @@ namespace OutboxFlow.SqlServer
             InboxTryAcquire = BuildInboxTryAcquire();
             InboxSelectOwner = BuildInboxSelectOwner();
             InboxPrune = "DELETE FROM " + InboxTable + " WHERE ProcessedUtc < @OlderThanUtc;";
+            PruneSucceeded = BuildPruneSucceeded();
+            QueueMetrics = BuildQueueMetrics();
+        }
+
+        /// <summary>
+        /// Gets the statement deleting one chunk of at most <c>@BatchSize</c> succeeded messages processed before
+        /// <c>@OlderThanUtc</c>. It is executed repeatedly, each execution committing on its own.
+        /// </summary>
+        public string PruneSucceeded { get; }
+
+        /// <summary>Gets the statement reading pending, retry-scheduled, and dead-lettered counts and the oldest eligibility time.</summary>
+        public string QueueMetrics { get; }
+
+        /// <summary>
+        /// Gets the multi-row insert of <paramref name="rowCount"/> messages. Generated identities are captured with
+        /// <c>OUTPUT INSERTED.Id, INSERTED.MessageId INTO @ids</c> and returned as <c>(Id, MessageId)</c> rows in no particular
+        /// order, so callers must correlate them by <c>MessageId</c>. Row <c>i</c> binds the parameters <c>@MessageId{i}</c>,
+        /// <c>@TenantId{i}</c>, <c>@Topic{i}</c>, <c>@PayloadJson{i}</c>, <c>@HeadersJson{i}</c>, <c>@IdempotencyKey{i}</c>,
+        /// <c>@CorrelationId{i}</c>, <c>@MaxAttempts{i}</c>, <c>@ScheduledUtc{i}</c>, and <c>@NextAttemptUtc{i}</c>; all rows share
+        /// <c>@CreatedUtc</c>.
+        /// </summary>
+        /// <param name="rowCount">Number of rows, from 1 to <see cref="MaxEnqueueBatchRows"/>.</param>
+        /// <returns>The SQL text.</returns>
+        public string GetEnqueueBatch(int rowCount)
+        {
+            if (rowCount <= 0 || rowCount > MaxEnqueueBatchRows)
+            {
+                throw new ArgumentOutOfRangeException(nameof(rowCount), rowCount, "Row count must be between 1 and " + MaxEnqueueBatchRows + ".");
+            }
+
+            return _enqueueBatchCache[rowCount] ??= BuildEnqueueBatch(rowCount);
+        }
+
+        /// <summary>
+        /// Gets the statement extending the leases of <paramref name="idCount"/> owned messages
+        /// (<c>@Id0</c> … <c>@Id{n-1}</c>) and returning the identifiers that were extended.
+        /// </summary>
+        /// <param name="idCount">Number of identifiers, from 1 to <see cref="MaxExtendLeaseBatchIds"/>.</param>
+        /// <returns>The SQL text.</returns>
+        public string GetExtendLeaseBatch(int idCount)
+        {
+            if (idCount <= 0 || idCount > MaxExtendLeaseBatchIds)
+            {
+                throw new ArgumentOutOfRangeException(nameof(idCount), idCount, "Identifier count must be between 1 and " + MaxExtendLeaseBatchIds + ".");
+            }
+
+            return _extendLeaseBatchCache[idCount] ??= BuildExtendLeaseBatch(idCount);
         }
 
         /// <summary>Gets the unquoted schema name.</summary>
@@ -158,6 +222,10 @@ namespace OutboxFlow.SqlServer
             yield return Pair(nameof(InboxTryAcquire), InboxTryAcquire);
             yield return Pair(nameof(InboxSelectOwner), InboxSelectOwner);
             yield return Pair(nameof(InboxPrune), InboxPrune);
+            yield return Pair(nameof(PruneSucceeded), PruneSucceeded);
+            yield return Pair(nameof(QueueMetrics), QueueMetrics);
+            yield return Pair("EnqueueBatch", GetEnqueueBatch(2));
+            yield return Pair("ExtendLeaseBatch", GetExtendLeaseBatch(2));
         }
 
         private static KeyValuePair<string, string> Pair(string name, string sql) => new KeyValuePair<string, string>(name, sql);
@@ -211,7 +279,9 @@ namespace OutboxFlow.SqlServer
                 + BuildIndex(table, "IX_" + tableName + "_Lease",
                     "NONCLUSTERED INDEX {index} ON {table} (Status, LockedUntilUtc) INCLUDE (LockedBy)")
                 + BuildIndex(table, "UX_" + tableName + "_MessageId",
-                    "UNIQUE NONCLUSTERED INDEX {index} ON {table} (MessageId)");
+                    "UNIQUE NONCLUSTERED INDEX {index} ON {table} (MessageId)")
+                + BuildIndex(table, "IX_" + tableName + "_Succeeded_ProcessedUtc",
+                    "NONCLUSTERED INDEX {index} ON {table} (ProcessedUtc, Id) WHERE Status = 3");
         }
 
         private string BuildDeadLetterDdl(string tableName)
@@ -273,6 +343,67 @@ namespace OutboxFlow.SqlServer
             + "VALUES (@MessageId, @TenantId, @Topic, @PayloadJson, @HeadersJson, @IdempotencyKey, @CorrelationId, @Status, 0, "
             + "@MaxAttempts, @CreatedUtc, @ScheduledUtc, @NextAttemptUtc, NULL, NULL, NULL, NULL);\n"
             + "SELECT CAST(SCOPE_IDENTITY() AS BIGINT);";
+
+        private string BuildEnqueueBatch(int rowCount)
+        {
+            StringBuilder sql = new StringBuilder(512 + (rowCount * 220));
+            sql.Append("SET NOCOUNT ON;\n")
+                .Append("DECLARE @ids TABLE (Id BIGINT NOT NULL, MessageId UNIQUEIDENTIFIER NOT NULL);\n")
+                .Append("INSERT INTO ").Append(OutboxTable).Append(" (").Append(OutboxInsertColumns).Append(")\n")
+                .Append("OUTPUT INSERTED.Id, INSERTED.MessageId INTO @ids (Id, MessageId)\n")
+                .Append("VALUES\n");
+            for (int i = 0; i < rowCount; i++)
+            {
+                string n = i.ToString(CultureInfo.InvariantCulture);
+                sql.Append(i == 0 ? "    (" : ",\n    (")
+                    .Append("@MessageId").Append(n)
+                    .Append(", @TenantId").Append(n)
+                    .Append(", @Topic").Append(n)
+                    .Append(", @PayloadJson").Append(n)
+                    .Append(", @HeadersJson").Append(n)
+                    .Append(", @IdempotencyKey").Append(n)
+                    .Append(", @CorrelationId").Append(n)
+                    .Append(", 0, 0, @MaxAttempts").Append(n)
+                    .Append(", @CreatedUtc, @ScheduledUtc").Append(n)
+                    .Append(", @NextAttemptUtc").Append(n)
+                    .Append(", NULL, NULL, NULL, NULL)");
+            }
+
+            sql.Append(";\nSELECT Id, MessageId FROM @ids;");
+            return sql.ToString();
+        }
+
+        private string BuildExtendLeaseBatch(int idCount)
+        {
+            StringBuilder sql = new StringBuilder(256 + (idCount * 8));
+            sql.Append("UPDATE ").Append(OutboxTable).Append('\n')
+                .Append("SET LockedUntilUtc = @LockedUntilUtc\n")
+                .Append("OUTPUT INSERTED.Id\n")
+                .Append("WHERE Id IN (");
+            for (int i = 0; i < idCount; i++)
+            {
+                if (i > 0)
+                {
+                    sql.Append(", ");
+                }
+
+                sql.Append("@Id").Append(i.ToString(CultureInfo.InvariantCulture));
+            }
+
+            sql.Append(") AND Status = 1 AND LockedBy = @WorkerId AND LockedUntilUtc > @UtcNow;");
+            return sql.ToString();
+        }
+
+        private string BuildPruneSucceeded() =>
+            "DELETE TOP (@BatchSize) FROM " + OutboxTable + "\n"
+            + "WHERE Status = 3 AND ProcessedUtc < @OlderThanUtc;";
+
+        private string BuildQueueMetrics() =>
+            "SELECT\n"
+            + "    (SELECT COUNT_BIG(*) FROM " + OutboxTable + " WHERE Status = 0) AS PendingCount,\n"
+            + "    (SELECT COUNT_BIG(*) FROM " + OutboxTable + " WHERE Status = 2) AS RetryScheduledCount,\n"
+            + "    (SELECT COUNT_BIG(*) FROM " + OutboxTable + " WHERE Status = 4) AS DeadLetterCount,\n"
+            + "    (SELECT MIN(NextAttemptUtc) FROM " + OutboxTable + " WHERE Status IN (0, 2)) AS OldestPendingUtc;";
 
         private string BuildClaimBatch() =>
             ";WITH due AS (\n"

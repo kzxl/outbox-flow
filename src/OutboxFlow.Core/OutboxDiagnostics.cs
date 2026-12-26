@@ -49,7 +49,10 @@ namespace OutboxFlow.Core
         internal static IDisposable? StartProcessActivity(OutboxMessage message)
         {
 #if NET8_0_OR_GREATER
-            Activity? activity = ActivitySource.StartActivity("outboxflow.process", ActivityKind.Consumer);
+            // A valid W3C trace context captured at publish time becomes the parent; otherwise the ambient activity is used.
+            Activity? activity = OutboxTraceContext.TryExtractParent(message.HeadersJson, out ActivityContext parent)
+                ? ActivitySource.StartActivity("outboxflow.process", ActivityKind.Consumer, parent)
+                : ActivitySource.StartActivity("outboxflow.process", ActivityKind.Consumer);
             if (activity is not null)
             {
                 activity.SetTag("messaging.system", "outboxflow");

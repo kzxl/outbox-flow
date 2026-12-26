@@ -70,8 +70,7 @@ namespace OutboxFlow.UnitTests
         public async Task EnqueueBatch_WithCallerTransaction_EnlistsEveryInsertAndDoesNotCommit()
         {
             SqlServerOutboxStore store = CreateStore();
-            long next = 100;
-            using FakeDbConnection connection = new FakeDbConnection(_ => ++next);
+            using FakeDbConnection connection = new FakeDbConnection(call => IdRows(call, 101));
             connection.Open();
             FakeDbTransaction transaction = (FakeDbTransaction)connection.BeginTransaction();
             List<OutboxMessage> batch = Enumerable.Range(0, 3).Select(_ => TestData.Message()).ToList();
@@ -79,7 +78,10 @@ namespace OutboxFlow.UnitTests
             Assert.Equal(3, await store.EnqueueBatchAsync(batch, connection, transaction));
 
             Assert.Equal(new long[] { 101, 102, 103 }, batch.Select(m => m.Id).ToArray());
-            Assert.All(connection.Calls, call => Assert.Same(transaction, call.Transaction));
+            FakeCommandCall call = Assert.Single(connection.Calls);
+            Assert.Same(transaction, call.Transaction);
+            Assert.Equal(store.Statements.GetEnqueueBatch(3), call.CommandText);
+            Assert.Equal(FakeCommandKind.Reader, call.Kind);
             Assert.False(transaction.Committed);
             Assert.False(transaction.IsDisposed);
             Assert.False(connection.IsDisposed);
@@ -89,8 +91,7 @@ namespace OutboxFlow.UnitTests
         [Fact]
         public async Task EnqueueBatch_WithoutConnection_CommitsOwnTransaction()
         {
-            long next = 0;
-            _responder = _ => ++next;
+            _responder = call => IdRows(call, 1);
             SqlServerOutboxStore store = CreateStore();
 
             await store.EnqueueBatchAsync(new[] { TestData.Message(), TestData.Message() });
@@ -107,13 +108,15 @@ namespace OutboxFlow.UnitTests
         public async Task EnqueueBatch_FailureInOwnTransaction_RollsBackAndLeavesMessagesUnassigned()
         {
             int calls = 0;
-            _responder = _ => ++calls == 2 ? new InvalidOperationException("insert failed") : (object)1L;
+            _responder = call => ++calls == 2 ? new InvalidOperationException("insert failed") : (object)IdRows(call, 1);
             SqlServerOutboxStore store = CreateStore();
-            OutboxMessage[] batch = { TestData.Message(), TestData.Message() };
+            OutboxMessage[] batch = Enumerable.Range(0, 150).Select(_ => TestData.Message()).ToArray();
 
             await Assert.ThrowsAsync<InvalidOperationException>(() => store.EnqueueBatchAsync(batch));
 
-            FakeDbTransaction transaction = Assert.Single(Assert.Single(_created).Transactions);
+            FakeDbConnection owned = Assert.Single(_created);
+            Assert.Equal(2, owned.Calls.Count);
+            FakeDbTransaction transaction = Assert.Single(owned.Transactions);
             Assert.False(transaction.Committed);
             Assert.True(transaction.RolledBack);
             Assert.All(batch, m => Assert.Equal(0L, m.Id));
@@ -295,6 +298,27 @@ namespace OutboxFlow.UnitTests
             FakeDbConnection connection = new FakeDbConnection(call => _responder(call));
             _created.Add(connection);
             return connection;
+        }
+
+        /// <summary>Answers a batch insert with one (Id, MessageId) row per bound MessageId parameter.</summary>
+        internal static DataTable IdRows(FakeCommandCall call, long firstId, bool reverse = false)
+        {
+            DataTable table = new DataTable();
+            table.Columns.Add("Id", typeof(long));
+            table.Columns.Add("MessageId", typeof(Guid));
+            int rows = call.Parameters.Keys.Count(k => k.StartsWith("MessageId", StringComparison.OrdinalIgnoreCase));
+            IEnumerable<int> order = Enumerable.Range(0, rows);
+            if (reverse)
+            {
+                order = order.Reverse();
+            }
+
+            foreach (int i in order)
+            {
+                table.Rows.Add(firstId + i, (Guid)call.Parameters["MessageId" + i]);
+            }
+
+            return table;
         }
 
         private static object?[] Row(long id, Guid messageId, DateTime nextAttemptUtc) =>

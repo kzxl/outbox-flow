@@ -4,6 +4,7 @@
     <Project Path="src/OutboxFlow.Core/OutboxFlow.Core.csproj" />
     <Project Path="src/OutboxFlow.SqlServer/OutboxFlow.SqlServer.csproj" />
     <Project Path="src/OutboxFlow.Hosting/OutboxFlow.Hosting.csproj" />
+    <Project Path="src/OutboxFlow.EntityFrameworkCore/OutboxFlow.EntityFrameworkCore.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/OutboxFlow.UnitTests/OutboxFlow.UnitTests.csproj" />

@@ -14,7 +14,8 @@ namespace OutboxFlow.Hosting
     {
         /// <summary>
         /// Registers the OutboxFlow relay (<see cref="OutboxRelayEngine"/>), its handler registry, default signal and clock,
-        /// <see cref="OutboxBackgroundService"/>, and <see cref="OutboxHealthCheck"/>. Calling the method again returns the
+        /// <see cref="OutboxBackgroundService"/>, <see cref="OutboxHealthCheck"/>, and <see cref="IOutboxPublisher"/>
+        /// (<see cref="OutboxPublisher"/>). Calling the method again returns the
         /// same builder and applies the additional configuration.
         /// </summary>
         /// <param name="services">Service collection.</param>
@@ -68,8 +69,18 @@ namespace OutboxFlow.Hosting
             services.TryAddSingleton<OutboxHandlerRegistry>(sp => sp.GetRequiredService<OutboxFlowBuilder>().BuildRegistry(sp));
             services.TryAddSingleton<OutboxRelayEngine>(CreateEngine);
             services.TryAddSingleton<OutboxHealthCheck>();
+            services.TryAddSingleton<IOutboxPublisher>(CreatePublisher);
             services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, OutboxBackgroundService>());
             return builder;
+        }
+
+        private static IOutboxPublisher CreatePublisher(IServiceProvider provider)
+        {
+            IOutboxStore store = provider.GetService<IOutboxStore>()
+                ?? throw new InvalidOperationException(
+                    "No IOutboxStore is registered. Call UseOutboxStore(...) or UseInMemoryStores() on the OutboxFlowBuilder.");
+
+            return new OutboxPublisher(store, provider.GetRequiredService<IOutboxSignal>());
         }
 
         private static OutboxRelayEngine CreateEngine(IServiceProvider provider)

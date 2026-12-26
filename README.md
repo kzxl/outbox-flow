@@ -56,10 +56,20 @@ exponential/decorrelated backoff, a dead-letter queue, and optional idempotency-
 | `OutboxFlow.Abstractions` | `netstandard2.0`          | None (0 dependencies)                                             | Contracts and message model.            |
 | `OutboxFlow.Core`         | `netstandard2.0`;`net8.0`;`net9.0` | `OutboxFlow.Abstractions`; `System.Threading.Channels` and `System.Text.Json` on `netstandard2.0` only | Relay engine, backoff, in-memory stores, `net8.0+` diagnostics. |
 | `OutboxFlow.SqlServer`    | `netstandard2.0`;`net8.0`;`net9.0` | `OutboxFlow.Abstractions`, `Dapper`, `Microsoft.Data.SqlClient`   | SQL Server 2012+; filtered claim index & `UPDLOCK`/`READPAST` batch claiming. |
-| `OutboxFlow.Hosting`      | `net8.0`;`net9.0`         | `OutboxFlow.Core`, `Microsoft.Extensions.*` abstractions          | Generic Host / ASP.NET Core DI, `OutboxBackgroundService`, `OutboxHealthCheck`. |
+| `OutboxFlow.Hosting`      | `net8.0`;`net9.0`         | `OutboxFlow.Core`, `Microsoft.Extensions.*` abstractions          | Generic Host / ASP.NET Core DI, `OutboxBackgroundService` (with auto-prune), `OutboxHealthCheck`. |
+| `OutboxFlow.EntityFrameworkCore` | `net8.0`;`net9.0`  | `OutboxFlow.Abstractions`, `Microsoft.EntityFrameworkCore.Relational` | `OutboxSaveChangesInterceptor` + `OutboxTransactionInterceptor` (post-commit signal notify). |
 
 `netstandard2.0` covers .NET Framework 4.6.1+, .NET Core 2.0+, and all modern .NET versions. Tracing and metrics are
 emitted from the `net8.0` and `net9.0` builds of `OutboxFlow.Core`; on `netstandard2.0` the instrumentation calls are no-ops.
+
+### What's new in v0.2.0
+
+- **Maintenance & auto-prune:** `IOutboxMaintenanceStore.PruneSucceededAsync` deletes `Status = 3` rows in chunked `DELETE TOP (@BatchSize)` batches backed by filtered index `IX_*_Succeeded_ProcessedUtc WHERE Status = 3`; configure automatic sweeps via `OutboxFlowHostingOptions`.
+- **Multi-row batch enqueue:** `SqlServerOutboxStore.EnqueueBatchAsync` chunks inserts (`<= 100` rows) using `OUTPUT INSERTED.Id, INSERTED.MessageId INTO @ids` with duplicate `MessageId` rejection.
+- **Coalesced batch lease renewal:** `IBatchLeaseStore` + worker-level `BatchLeaseCoordinator` extend active leases in batches and cancel only the CTS of lost-lease message IDs.
+- **Publisher & W3C trace propagation:** `IOutboxPublisher` / `OutboxPublisher` (with `JsonTypeInfo<T>` AOT overload on `net8.0+`) injects W3C `traceparent`/`tracestate` into `HeadersJson`; `OutboxDiagnostics` restores parent `ActivityContext` on consumption.
+- **Metrics & lag health checks:** `IOutboxMetricsStore.GetQueueMetricsAsync` powers optional `MaxPendingLag` and `MaxDeadLetterCount` checks in `OutboxHealthCheck`.
+- **EF Core integration:** `OutboxSaveChangesInterceptor` enqueues staged messages inside the ambient transaction, and `OutboxTransactionInterceptor` calls `IOutboxSignal.Notify()` only after outer transaction commit.
 
 ### SQL Server & Hosting integration
 

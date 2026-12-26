@@ -17,8 +17,10 @@ namespace OutboxFlow.Core
     /// A single producer polls the store with an adaptive interval (reset to <see cref="OutboxOptions.PollIntervalMin"/>
     /// while messages flow or a signal arrives, doubled up to <see cref="OutboxOptions.PollIntervalMax"/> while idle) and
     /// writes claimed messages into a bounded channel (<see cref="BoundedChannelFullMode.Wait"/>), providing back-pressure.
-    /// <see cref="OutboxOptions.MaxDegreeOfParallelism"/> consumers process messages through the middleware pipeline while a
-    /// <see cref="LeaseRenewer"/> keeps each lease alive.
+    /// <see cref="OutboxOptions.MaxDegreeOfParallelism"/> consumers process messages through the middleware pipeline while
+    /// leases are kept alive: by one <see cref="BatchLeaseCoordinator"/> per run when the store implements
+    /// <see cref="IBatchLeaseStore"/> (and <see cref="OutboxOptions.UseBatchLeaseRenewal"/> is enabled), otherwise by one
+    /// <see cref="LeaseRenewer"/> per message.
     /// </para>
     /// <para>
     /// Delivery is at-least-once. <see cref="StopAsync"/> stops polling, drains buffered and in-flight messages for up to
@@ -127,6 +129,12 @@ namespace OutboxFlow.Core
         /// <summary>Gets the relay options.</summary>
         public OutboxOptions Options => _options;
 
+        /// <summary>Gets the clock used by the relay.</summary>
+        public ITimeProvider TimeProvider => _timeProvider;
+
+        /// <summary>Gets the store the relay claims from.</summary>
+        public IOutboxStore Store => _store;
+
         /// <summary>Gets a value indicating whether the background loops are running.</summary>
         public bool IsRunning
         {
@@ -145,11 +153,11 @@ namespace OutboxFlow.Core
         /// <exception cref="InvalidOperationException">The relay is already running.</exception>
         public Task StartAsync(CancellationToken cancellationToken = default)
         {
-            ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
 
             lock (_lifecycleGate)
             {
+                ThrowIfDisposed();
                 if (_run is not null)
                 {
                     throw new InvalidOperationException("The relay is already running.");
@@ -167,12 +175,14 @@ namespace OutboxFlow.Core
                 RunState run = new RunState(channel);
                 CancellationToken stopToken = run.StopCts.Token;
                 CancellationToken processingToken = run.ProcessingCts.Token;
+                BatchLeaseCoordinator? coordinator = CreateLeaseCoordinator();
+                run.LeaseCoordinator = coordinator;
 
                 run.Producer = Task.Run(() => ProduceAsync(channel, stopToken, processingToken), CancellationToken.None);
                 Task[] consumers = new Task[_options.MaxDegreeOfParallelism];
                 for (int i = 0; i < consumers.Length; i++)
                 {
-                    consumers[i] = Task.Run(() => ConsumeAsync(channel.Reader, processingToken), CancellationToken.None);
+                    consumers[i] = Task.Run(() => ConsumeAsync(channel.Reader, coordinator, processingToken), CancellationToken.None);
                 }
 
                 run.Consumers = consumers;
@@ -228,6 +238,12 @@ namespace OutboxFlow.Core
                 drained = await WaitAsync(all, ForcedStopGracePeriod, CancellationToken.None).ConfigureAwait(false);
             }
 
+            // Stop coalesced renewal; abandoned handlers have already been cancelled and their leases will expire.
+            if (run.LeaseCoordinator is not null)
+            {
+                await run.LeaseCoordinator.DisposeAsync().ConfigureAwait(false);
+            }
+
             if (drained)
             {
                 // Loops never fault, but observe the task to be safe.
@@ -280,16 +296,27 @@ namespace OutboxFlow.Core
                 return 0;
             }
 
-            using (SemaphoreSlim gate = new SemaphoreSlim(_options.MaxDegreeOfParallelism, _options.MaxDegreeOfParallelism))
+            BatchLeaseCoordinator? coordinator = CreateLeaseCoordinator();
+            try
             {
-                Task[] tasks = new Task[batch.Count];
-                for (int i = 0; i < batch.Count; i++)
+                using (SemaphoreSlim gate = new SemaphoreSlim(_options.MaxDegreeOfParallelism, _options.MaxDegreeOfParallelism))
                 {
-                    OutboxMessage message = batch[i];
-                    tasks[i] = ProcessWithGateAsync(gate, message, cancellationToken);
-                }
+                    Task[] tasks = new Task[batch.Count];
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        OutboxMessage message = batch[i];
+                        tasks[i] = ProcessWithGateAsync(gate, message, coordinator, cancellationToken);
+                    }
 
-                await Task.WhenAll(tasks).ConfigureAwait(false);
+                    await Task.WhenAll(tasks).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                if (coordinator is not null)
+                {
+                    await coordinator.DisposeAsync().ConfigureAwait(false);
+                }
             }
 
             return batch.Count;
@@ -480,7 +507,10 @@ namespace OutboxFlow.Core
             }
         }
 
-        private async Task ConsumeAsync(ChannelReader<OutboxMessage> reader, CancellationToken processingToken)
+        private async Task ConsumeAsync(
+            ChannelReader<OutboxMessage> reader,
+            BatchLeaseCoordinator? coordinator,
+            CancellationToken processingToken)
         {
             try
             {
@@ -488,7 +518,7 @@ namespace OutboxFlow.Core
                 {
                     while (!processingToken.IsCancellationRequested && reader.TryRead(out OutboxMessage? message))
                     {
-                        await ProcessMessageAsync(message, processingToken).ConfigureAwait(false);
+                        await ProcessMessageAsync(message, coordinator, processingToken).ConfigureAwait(false);
                     }
                 }
             }
@@ -498,12 +528,16 @@ namespace OutboxFlow.Core
             }
         }
 
-        private async Task ProcessWithGateAsync(SemaphoreSlim gate, OutboxMessage message, CancellationToken cancellationToken)
+        private async Task ProcessWithGateAsync(
+            SemaphoreSlim gate,
+            OutboxMessage message,
+            BatchLeaseCoordinator? coordinator,
+            CancellationToken cancellationToken)
         {
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                await ProcessMessageAsync(message, cancellationToken).ConfigureAwait(false);
+                await ProcessMessageAsync(message, coordinator, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -511,7 +545,30 @@ namespace OutboxFlow.Core
             }
         }
 
-        private async Task ProcessMessageAsync(OutboxMessage message, CancellationToken cancellationToken)
+        private BatchLeaseCoordinator? CreateLeaseCoordinator() =>
+            _options.UseBatchLeaseRenewal && _store is IBatchLeaseStore batchStore
+                ? new BatchLeaseCoordinator(batchStore, _options.WorkerId, _options.LeaseDuration, _options.LeaseRenewalInterval)
+                : null;
+
+        private ILeaseHandle CreateLeaseHandle(OutboxMessage message, BatchLeaseCoordinator? coordinator, CancellationToken cancellationToken)
+        {
+            if (coordinator is not null
+                && coordinator.TryRegister(message.Id, cancellationToken, out BatchLeaseRegistration? registration))
+            {
+                return registration!;
+            }
+
+            // No batch-capable store, or the same message is already being renewed: fall back to a dedicated renewer.
+            return new LeaseRenewer(
+                _store,
+                message.Id,
+                _options.WorkerId,
+                _options.LeaseDuration,
+                _options.LeaseRenewalInterval,
+                cancellationToken);
+        }
+
+        private async Task ProcessMessageAsync(OutboxMessage message, BatchLeaseCoordinator? coordinator, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _inFlight);
             IDisposable? activity = OutboxDiagnostics.StartProcessActivity(message);
@@ -521,7 +578,7 @@ namespace OutboxFlow.Core
 
             try
             {
-                ProcessOutcome result = await ProcessCoreAsync(message, cancellationToken).ConfigureAwait(false);
+                ProcessOutcome result = await ProcessCoreAsync(message, coordinator, cancellationToken).ConfigureAwait(false);
                 outcome = result.Outcome;
                 error = result.Error;
             }
@@ -543,7 +600,10 @@ namespace OutboxFlow.Core
             }
         }
 
-        private async Task<ProcessOutcome> ProcessCoreAsync(OutboxMessage message, CancellationToken cancellationToken)
+        private async Task<ProcessOutcome> ProcessCoreAsync(
+            OutboxMessage message,
+            BatchLeaseCoordinator? coordinator,
+            CancellationToken cancellationToken)
         {
             int maxAttempts = message.MaxAttempts > 0 ? message.MaxAttempts : _options.RetryBackoff.MaxAttempts;
 
@@ -579,13 +639,7 @@ namespace OutboxFlow.Core
             }
 
             OutboxHandleResult result;
-            LeaseRenewer renewer = new LeaseRenewer(
-                _store,
-                message.Id,
-                _options.WorkerId,
-                _options.LeaseDuration,
-                _options.LeaseRenewalInterval,
-                cancellationToken);
+            ILeaseHandle renewer = CreateLeaseHandle(message, coordinator, cancellationToken);
             try
             {
                 try
@@ -769,6 +823,8 @@ namespace OutboxFlow.Core
             public CancellationTokenSource StopCts { get; } = new CancellationTokenSource();
 
             public CancellationTokenSource ProcessingCts { get; } = new CancellationTokenSource();
+
+            public BatchLeaseCoordinator? LeaseCoordinator { get; set; }
 
             public Task Producer { get; set; } = Task.CompletedTask;
 
