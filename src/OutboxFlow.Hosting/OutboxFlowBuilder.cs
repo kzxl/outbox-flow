@@ -306,6 +306,20 @@ namespace OutboxFlow.Hosting
             return this;
         }
 
+        /// <summary>
+        /// Enables periodic pruning of succeeded messages (and, when <see cref="OutboxFlowHostingOptions.InboxRetention"/>
+        /// is set, of inbox records) by <see cref="OutboxBackgroundService"/>.
+        /// </summary>
+        /// <param name="configure">Optional configuration of interval, retention, and chunk size.</param>
+        /// <returns>This builder.</returns>
+        public OutboxFlowBuilder EnableAutoPrune(Action<OutboxFlowHostingOptions>? configure = null)
+        {
+            HostingOptions.AutoPruneEnabled = true;
+            configure?.Invoke(HostingOptions);
+            HostingOptions.Validate();
+            return this;
+        }
+
         /// <summary>Configures the health check thresholds.</summary>
         /// <param name="configure">Configuration callback.</param>
         /// <returns>This builder.</returns>

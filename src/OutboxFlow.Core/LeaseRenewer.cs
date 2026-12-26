@@ -15,7 +15,7 @@ namespace OutboxFlow.Core
     /// handler can stop work that another worker may now be repeating. Disposal stops the loop without cancelling
     /// <see cref="Token"/>.
     /// </remarks>
-    public sealed class LeaseRenewer : IAsyncDisposable, IDisposable
+    public sealed class LeaseRenewer : IAsyncDisposable, IDisposable, ILeaseHandle
     {
         private readonly IOutboxStore _store;
         private readonly long _messageId;

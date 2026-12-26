@@ -15,7 +15,9 @@
     <ProjectReference Include="..\..\src\OutboxFlow.Core\OutboxFlow.Core.csproj" />
     <ProjectReference Include="..\..\src\OutboxFlow.SqlServer\OutboxFlow.SqlServer.csproj" />
     <ProjectReference Include="..\..\src\OutboxFlow.Hosting\OutboxFlow.Hosting.csproj" />
+    <ProjectReference Include="..\..\src\OutboxFlow.EntityFrameworkCore\OutboxFlow.EntityFrameworkCore.csproj" />
     <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />

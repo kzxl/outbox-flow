@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net9.0</TargetFrameworks>
+    <PackageId>OutboxFlow.EntityFrameworkCore</PackageId>
+    <Description>Entity Framework Core integration for OutboxFlow: stage outbox messages on a DbContext and enqueue them atomically inside SaveChanges, with post-commit relay notification.</Description>
+    <PackageTags>outbox;efcore;entity-framework-core;transactional-outbox;dotnet</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\OutboxFlow.Abstractions\OutboxFlow.Abstractions.csproj" />
+    <ProjectReference Include="..\OutboxFlow.Core\OutboxFlow.Core.csproj" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="OutboxFlow.UnitTests" />
+  </ItemGroup>
+</Project>

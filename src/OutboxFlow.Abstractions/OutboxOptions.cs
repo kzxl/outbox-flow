@@ -49,6 +49,13 @@ namespace OutboxFlow.Abstractions
         /// </summary>
         public bool DeadLetterOnMissingHandler { get; set; } = true;
 
+        /// <summary>
+        /// When <see langword="true"/> and the store implements <see cref="IBatchLeaseStore"/>, the relay renews the leases of
+        /// all in-flight messages with one coalesced call per <see cref="LeaseRenewalInterval"/> instead of one renewal loop
+        /// per message. Default: <see langword="true"/>.
+        /// </summary>
+        public bool UseBatchLeaseRenewal { get; set; } = true;
+
         /// <summary>Validates the option values.</summary>
         /// <exception cref="ArgumentException">A value is missing or outside its permitted range.</exception>
         public void Validate()
